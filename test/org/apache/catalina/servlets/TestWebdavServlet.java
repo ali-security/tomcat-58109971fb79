@@ -21,7 +21,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
+import java.util.Hashtable;
 import java.util.List;
 import java.util.Map;
 
@@ -208,10 +208,10 @@ public class TestWebdavServlet extends TomcatBaseTest {
 
         tomcat.start();
 
-        Method copy = WebdavServlet.class.getDeclaredMethod("copyResource", Map.class, String.class, String.class);
+        Method copy = WebdavServlet.class.getDeclaredMethod("copyResource", Hashtable.class, String.class, String.class);
         copy.setAccessible(true);
 
-        Map<String,Integer> errorList = new HashMap<>();
+        Hashtable<String,Integer> errorList = new Hashtable<>();
         Object result = copy.invoke(servlet, errorList, "/WEB-INF", "/leaked-web-inf");
         Assert.assertEquals(Boolean.TRUE, result);
         Assert.assertTrue(errorList.isEmpty());
