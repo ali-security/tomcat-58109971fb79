@@ -1,0 +1,185 @@
+# Seal build of Apache Tomcat 9.0.65 (tomcat-embed-core). Upstream ships no GitHub Actions
+# CI at this tag; its only CI is .travis.yml, which this workflow ports to GitHub jobs:
+# - same JDK (Temurin 11.0.15+10), same Ant targets and test properties as .travis.yml
+#   (test.threads=4, test.relaxTiming=true, test.excludePerformance=true, test.apr.loc = a
+#   Tomcat Native build), `ant test` = test-nio + test-nio2 + test-apr, here one connector per
+#   leg and each connector split by package so every test runs in exactly one leg.
+# - the release jar is `ant embed-jars` (BUILDING.txt); build.properties.release supplies
+#   version.dev= and the release timestamp.
+# - Tomcat Native = tomcat-native.version from build.properties.default (1.2.35), built against
+#   OpenSSL 1.1.1 (the OpenSSL line it was released with; the runner's OpenSSL 3.x is newer than
+#   Tomcat 9.0.65's test expectations), which also serves as test.openssl.path.
+name: Seal Build and Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test class names to run instead of the full suite'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  Release_Jar:
+    name: Release jar (tomcat-embed-core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Git Checkout
+      uses: actions/checkout@v4
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        java-version: '11.0.15+10'
+        distribution: temurin
+        cache: ''
+    - name: Cache Tomcat build libraries
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Build embed jars
+      run: |
+        set -euo pipefail
+        ant -version
+        java -version
+        ant -noinput embed-jars
+        mkdir -p seal-dist
+        cp output/embed/tomcat-embed-core.jar seal-dist/tomcat-embed-core-9.0.65.jar
+        unzip -l seal-dist/tomcat-embed-core-9.0.65.jar | tail -1
+    - name: Upload jar
+      uses: actions/upload-artifact@v4
+      with:
+        name: tomcat-embed-core-jar
+        path: seal-dist/tomcat-embed-core-9.0.65.jar
+        if-no-files-found: error
+
+  Jdk_Tests:
+    # JDK 17 and 21: the suites whose code has Java 16+ only paths (Unix domain sockets,
+    # the Java 12+/16+/21 handling of the canonical file name cache).
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21']
+    name: JDK ${{ matrix.java }} tests nio (unix socket, compat, webresources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Git Checkout
+      uses: actions/checkout@v4
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        java-version: ${{ matrix.java }}
+        distribution: temurin
+        cache: ''
+    - name: Cache Tomcat build libraries
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Regenerate expired test certificates
+      run: bash .github/seal-make-test-certs.sh
+    - name: Run tests
+      run: |
+        set -euo pipefail
+        java -version
+        ant -noinput test-nio -Dtest.name='org/apache/tomcat/util/net/TestXxxEndpoint.java,org/apache/tomcat/util/net/TestNioEndpointUnixDomainSocket.java,org/apache/tomcat/util/compat/Test*.java,org/apache/catalina/webresources/Test*.java' -Dtest.threads=4 -Dtest.relaxTiming=true -Dtest.excludePerformance=true -Dtest.verbose=false test-status
+      env:
+        ANT_OPTS: -Xmx2g
+    - name: Test summary
+      if: ${{ !cancelled() }}
+      run: python3 .github/seal-test-summary.py output/build/logs test
+
+  Full_Tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        connector: [nio, nio2, apr]
+        suite:
+          - leg: catalina
+            pattern: 'org/apache/catalina/**/Test*.java'
+          - leg: coyote
+            pattern: 'org/apache/coyote/**/Test*.java'
+          - leg: tomcat
+            pattern: 'org/apache/tomcat/**/Test*.java'
+          - leg: javax-el-jasper-juli-naming-util
+            pattern: 'javax/**/Test*.java,org/apache/el/**/Test*.java,org/apache/jasper/**/Test*.java,org/apache/juli/**/Test*.java,org/apache/naming/**/Test*.java,util/**/Test*.java'
+    name: Full tests ${{ matrix.connector }} (${{ matrix.suite.leg }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+    - name: Git Checkout
+      uses: actions/checkout@v4
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        java-version: '11.0.15+10'
+        distribution: temurin
+        cache: ''
+    - name: Cache Tomcat build libraries
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Install APR development headers
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q libapr1-dev
+    - name: Regenerate expired test certificates
+      run: |
+        set -euo pipefail
+        /usr/bin/openssl version
+        bash .github/seal-make-test-certs.sh
+    - name: Cache OpenSSL and Tomcat Native
+      id: native-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ runner.temp }}/openssl
+          ${{ runner.temp }}/tcnative
+        key: native-${{ runner.os }}-${{ runner.arch }}-java11.0.15-openssl-1.1.1w-tcnative-1.2.35
+    - name: Build OpenSSL and Tomcat Native for the OpenSSL/APR test variants
+      if: steps.native-cache.outputs.cache-hit != 'true'
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        curl -fsSL -o openssl.tar.gz https://github.com/openssl/openssl/releases/download/OpenSSL_1_1_1w/openssl-1.1.1w.tar.gz
+        echo "cf3098950cb4d853ad95c0841f1f9c6d3dc102dccfcacd521d93925208b76ac8  openssl.tar.gz" | sha256sum -c -
+        tar xzf openssl.tar.gz
+        (cd openssl-1.1.1w && ./config shared no-tests -std=gnu11 --prefix="$RUNNER_TEMP/openssl" --libdir=lib > /dev/null && make -s -j"$(nproc)" > /dev/null && make -s install_sw > /dev/null)
+        TCN=1.2.35
+        curl -fsSL -o tcnative.tar.gz https://archive.apache.org/dist/tomcat/tomcat-connectors/native/$TCN/source/tomcat-native-$TCN-src.tar.gz
+        echo "a290eb0cd940e1f8de0caba72517d9999d4e9c96f1a19e0ef7ccdabf039ba86b48d1c6f554f59decd87e2ef03ec3e3bfcce694a92e1db130966987c1e37b5c8d  tcnative.tar.gz" | sha512sum -c -
+        tar xzf tcnative.tar.gz
+        (cd tomcat-native-$TCN-src/native && ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl="$RUNNER_TEMP/openssl" --prefix="$RUNNER_TEMP/tcnative" > /dev/null && make -s -j"$(nproc)" > /dev/null && make -s install > /dev/null)
+    - name: Export OpenSSL and Tomcat Native paths
+      run: |
+        set -euo pipefail
+        echo "LD_LIBRARY_PATH=$RUNNER_TEMP/openssl/lib:$RUNNER_TEMP/tcnative/lib" >> "$GITHUB_ENV"
+        echo "$RUNNER_TEMP/openssl/bin" >> "$GITHUB_PATH"
+        LD_LIBRARY_PATH="$RUNNER_TEMP/openssl/lib" "$RUNNER_TEMP/openssl/bin/openssl" version
+        ls -l "$RUNNER_TEMP/tcnative/lib"
+    - name: Run tests
+      run: |
+        set -euo pipefail
+        PATTERN='${{ matrix.suite.pattern }}'
+        FILTER='${{ inputs.test-filter }}'
+        if [ -n "$FILTER" ]; then
+          if [ "${{ matrix.suite.leg }}" != "catalina" ]; then
+            echo "test-filter set: the selected tests run in the catalina legs only"
+            exit 0
+          fi
+          PATTERN=$(for t in $FILTER; do printf '**/%s.java,' "$t"; done)
+          PATTERN=${PATTERN%,}
+        fi
+        echo "Running test.name=$PATTERN"
+        ant -noinput test-${{ matrix.connector }} -Dtest.name="$PATTERN" -Dtest.threads=4 -Dtest.relaxTiming=true -Dtest.excludePerformance=true -Dtest.verbose=false -Dtest.apr.loc="$RUNNER_TEMP/tcnative/lib" -Dtest.openssl.path="$RUNNER_TEMP/openssl/bin/openssl" test-status
+      env:
+        ANT_OPTS: -Xmx2g
+    - name: Test summary
+      if: ${{ !cancelled() }}
+      run: python3 .github/seal-test-summary.py output/build/logs test
